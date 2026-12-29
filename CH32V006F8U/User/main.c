@@ -1,0 +1,224 @@
+/********************************** (C) COPYRIGHT *******************************
+ * File Name          : main.c
+ * Description        : Bus-Powered OpenTherm Room Thermostat (CH32V006F8U6)
+ *******************************************************************************/
+
+#include "debug.h"
+#include "board_pins.h"
+#include "flash_cfg.h"
+#include "opentherm.h"
+#include "bme280.h"
+#include "weact_epd.h"
+
+extern void ot_rx_edge_isr(void);
+
+static volatile uint32_t sys_ms = 0;
+static volatile int8_t   enc_delta = 0;
+static volatile bool     btn_pressed_flag = false;
+
+static thermostat_cfg_t cfg;
+static ot_status_t      ot_st = {0};
+
+void SysTick_Handler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
+void SysTick_Handler(void) {
+    SysTick->SR = 0;
+    sys_ms++;
+}
+
+void EXTI7_0_IRQHandler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
+void EXTI7_0_IRQHandler(void) {
+    /* EXTI4: OpenTherm RX edge (PD4) */
+    if (EXTI_GetITStatus(EXTI_Line4) != RESET) {
+        EXTI_ClearITPendingBit(EXTI_Line4);
+        ot_rx_edge_isr();
+    }
+    /* EXTI6: Rotary Encoder Phase B falling edge (PD6) */
+    if (EXTI_GetITStatus(EXTI_Line6) != RESET) {
+        EXTI_ClearITPendingBit(EXTI_Line6);
+        if (GPIO_ReadInputDataBit(ENC_A_PORT, ENC_A_PIN) == Bit_SET) enc_delta++;
+        else                                                         enc_delta--;
+    }
+    /* EXTI3: Encoder Pushbutton falling edge (PC3) */
+    if (EXTI_GetITStatus(EXTI_Line3) != RESET) {
+        EXTI_ClearITPendingBit(EXTI_Line3);
+        btn_pressed_flag = true;
+    }
+    /* EXTI0: e-Paper BUSY falling edge (PC0) */
+    if (EXTI_GetITStatus(EXTI_Line0) != RESET) {
+        EXTI_ClearITPendingBit(EXTI_Line0);
+    }
+}
+
+static void encoder_init(void) {
+    GPIO_InitTypeDef GPIO_InitStructure = {0};
+    EXTI_InitTypeDef EXTI_InitStructure = {0};
+
+    RCC_PB2PeriphClockCmd(RCC_PB2Periph_GPIOC | RCC_PB2Periph_GPIOD | RCC_PB2Periph_AFIO, ENABLE);
+
+    /* External 220k pull-ups are fitted on PCB */
+    GPIO_InitStructure.GPIO_Mode = GPIO_Mode_IN_FLOATING;
+
+    GPIO_InitStructure.GPIO_Pin = ENC_BTN_PIN | ENC_A_PIN;
+    GPIO_Init(GPIOC, &GPIO_InitStructure);
+
+    GPIO_InitStructure.GPIO_Pin = ENC_B_PIN;
+    GPIO_Init(GPIOD, &GPIO_InitStructure);
+
+    GPIO_EXTILineConfig(GPIO_PortSourceGPIOD, GPIO_PinSource6); /* ENC_B -> EXTI6 */
+    GPIO_EXTILineConfig(GPIO_PortSourceGPIOC, GPIO_PinSource3); /* ENC_BTN -> EXTI3 */
+
+    EXTI_InitStructure.EXTI_Line = EXTI_Line6 | EXTI_Line3;
+    EXTI_InitStructure.EXTI_Mode = EXTI_Mode_Interrupt;
+    EXTI_InitStructure.EXTI_Trigger = EXTI_Trigger_Falling;
+    EXTI_InitStructure.EXTI_LineCmd = ENABLE;
+    EXTI_Init(&EXTI_InitStructure);
+}
+
+static void adjust_menu_param(uint8_t idx, int8_t step) {
+    switch (idx) {
+        case 0: /* CU: 0..10 */
+            if (step > 0 && cfg.curve_cu < 10) cfg.curve_cu++;
+            if (step < 0 && cfg.curve_cu > 0)  cfg.curve_cu--;
+            break;
+        case 1: /* OF: 20.0 .. 40.0 C (step 1.0 C) */
+            cfg.offset_of_x10 += step * 10;
+            if (cfg.offset_of_x10 > 400) cfg.offset_of_x10 = 400;
+            if (cfg.offset_of_x10 < 200) cfg.offset_of_x10 = 200;
+            break;
+        case 2: /* RI: 0..5 */
+            if (step > 0 && cfg.room_influence < 5) cfg.room_influence++;
+            if (step < 0 && cfg.room_influence > 0) cfg.room_influence--;
+            break;
+        case 3: /* HI: 40.0 .. 85.0 C (step 5.0 C) */
+            cfg.flow_max_x10 += step * 50;
+            if (cfg.flow_max_x10 > 850) cfg.flow_max_x10 = 850;
+            if (cfg.flow_max_x10 < 400) cfg.flow_max_x10 = 400;
+            break;
+    }
+}
+
+int main(void) {
+    NVIC_PriorityGroupConfig(NVIC_PriorityGroup_1);
+    SystemCoreClockUpdate();
+    Delay_Init();
+
+#if (SDI_PRINT == SDI_PR_OPEN)
+    SDI_Printf_Enable();
+#endif
+
+    /* Configure 1 ms SysTick interrupt */
+    SysTick->CTLR = 0;
+    SysTick->SR   = 0;
+    SysTick->CNT  = 0;
+    SysTick->CMP  = (SystemCoreClock / 1000UL) - 1;
+    SysTick->CTLR = 0x0F;
+    NVIC_EnableIRQ(SysTick_IRQn);
+
+    cfg_load(&cfg);
+    epd_gpio_init();
+    encoder_init();
+    ot_init();
+
+    int16_t t_room_x10 = 210;
+    uint8_t hum_pct    = 50;
+    if (bme280_init()) {
+        bme280_read_forced(&t_room_x10, &hum_pct);
+    }
+
+    /* Initial boot full e-Paper refresh */
+    epd_render_main(&cfg, t_room_x10, hum_pct, &ot_st, false);
+
+    uint32_t last_ot_ms       = 0;
+    uint32_t last_bme_ms      = 0;
+    uint32_t last_full_epd_ms = 0;
+    uint32_t pending_epd_ms   = 0;
+    uint32_t pending_save_ms  = 0;
+
+    bool    in_menu  = false;
+    uint8_t menu_idx = 0;
+
+    while (1) {
+        uint32_t now = sys_ms;
+
+        /* 1. Handle Encoder Rotation */
+        if (enc_delta != 0) {
+            int8_t d = enc_delta;
+            enc_delta = 0;
+            if (!in_menu) {
+                cfg.t_setpoint_x10 += d * 5; /* 0.5 C per detent */
+                if (cfg.t_setpoint_x10 > 300) cfg.t_setpoint_x10 = 300;
+                if (cfg.t_setpoint_x10 < 100) cfg.t_setpoint_x10 = 100;
+                pending_epd_ms  = now + 350;  /* Partial refresh 350 ms after stop */
+                pending_save_ms = now + 8000; /* Save to Flash 8 s after stop */
+            } else {
+                adjust_menu_param(menu_idx, (d > 0) ? 1 : -1);
+                pending_epd_ms = now + 250;
+            }
+        }
+
+        /* 2. Handle Encoder Pushbutton (Short click vs 2.5 s Hold) */
+        if (btn_pressed_flag) {
+            btn_pressed_flag = false;
+            uint32_t press_start = sys_ms;
+            while (GPIO_ReadInputDataBit(ENC_BTN_PORT, ENC_BTN_PIN) == Bit_RESET) {
+                if ((sys_ms - press_start) > 2500) break;
+            }
+            uint32_t held = sys_ms - press_start;
+            if (held >= 2500) {
+                if (!in_menu) {
+                    in_menu = true;
+                    menu_idx = 0;
+                    epd_render_menu(&cfg, menu_idx);
+                } else {
+                    in_menu = false;
+                    cfg_save(&cfg);
+                    epd_render_main(&cfg, t_room_x10, hum_pct, &ot_st, false);
+                }
+            } else if (held > 30 && in_menu) {
+                menu_idx = (menu_idx + 1) & 0x03;
+                epd_render_menu(&cfg, menu_idx);
+            }
+        }
+
+        /* 3. Mandatory 1,000 ms OpenTherm Poll */
+        if ((now - last_ot_ms) >= 1000) {
+            last_ot_ms = now;
+            ot_poll_step(&cfg, t_room_x10, &ot_st);
+
+            /* Execute deferred Flash save safely inside OpenTherm idle gap */
+            if (pending_save_ms && (int32_t)(now - pending_save_ms) >= 0) {
+                pending_save_ms = 0;
+                cfg_save(&cfg);
+            }
+        }
+
+        /* 4. Read BME280 in Forced Mode every 10 s (0.1 uA idle) */
+        if ((now - last_bme_ms) >= 10000) {
+            last_bme_ms = now;
+            int16_t new_t;
+            uint8_t new_h;
+            if (bme280_read_forced(&new_t, &new_h)) {
+                if (new_t != t_room_x10 && !in_menu && pending_epd_ms == 0) {
+                    pending_epd_ms = now + 100;
+                }
+                t_room_x10 = new_t;
+                hum_pct    = new_h;
+            }
+        }
+
+        /* 5. Execute Deferred e-Paper Refresh (Partial or Periodic Full) */
+        if (pending_epd_ms && (int32_t)(now - pending_epd_ms) >= 0) {
+            pending_epd_ms = 0;
+            if (in_menu) {
+                epd_render_menu(&cfg, menu_idx);
+            } else {
+                bool full_due = ((now - last_full_epd_ms) >= 600000UL); /* Every 10 min */
+                epd_render_main(&cfg, t_room_x10, hum_pct, &ot_st, !full_due);
+                if (full_due) last_full_epd_ms = now;
+            }
+        }
+
+        /* Sleep CPU until next interrupt (~0.4 mA average draw) */
+        __WFI();
+    }
+}
