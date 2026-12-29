@@ -115,7 +115,11 @@ int main(void) {
     NVIC_EnableIRQ(SysTick_IRQn);
 
     /* Allow C3 (1,000 uF) reservoir capacitor to charge on cold bus boot */
-    Delay_Ms(600);
+    /* Wait 600 ms using sys_ms (never call WCH Delay_Ms() once SysTick_IRQn is active) */
+    uint32_t boot_t0 = sys_ms;
+    while ((sys_ms - boot_t0) < 600) {
+        __WFI();
+    }
 
     cfg_load(&cfg);
     epd_gpio_init();
