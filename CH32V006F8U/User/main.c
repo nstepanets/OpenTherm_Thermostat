@@ -175,7 +175,7 @@ int main(void) {
                 if (!in_menu) {
                     in_menu = true;
                     menu_idx = 0;
-                    epd_render_menu(&cfg, menu_idx);
+                    epd_render_menu(&cfg, menu_idx, false);
                 } else {
                     in_menu = false;
                     cfg_save(&cfg);
@@ -183,7 +183,7 @@ int main(void) {
                 }
             } else if (held > 30 && in_menu) {
                 menu_idx = (menu_idx + 1) & 0x03;
-                epd_render_menu(&cfg, menu_idx);
+                epd_render_menu(&cfg, menu_idx, true);
             }
         }
 
@@ -226,7 +226,7 @@ int main(void) {
         if (pending_epd_ms && (int32_t)(now - pending_epd_ms) >= 0) {
             pending_epd_ms = 0;
             if (in_menu) {
-                epd_render_menu(&cfg, menu_idx);
+                epd_render_menu(&cfg, menu_idx, true);
             } else {
                 bool full_due = force_full_epd || ((now - last_full_epd_ms) >= 600000UL); /* Every 10 min */
                 force_full_epd = false;

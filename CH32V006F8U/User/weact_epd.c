@@ -56,8 +56,9 @@ static const uint8_t font5x7[64][5] = {
 };
 
 static void delay_ms(uint16_t ms) {
+    uint32_t loops_per_ms = SystemCoreClock / 8000UL;
     while (ms--) {
-        for (volatile uint16_t i = 0; i < 800; i++);
+        for (volatile uint32_t i = 0; i < loops_per_ms; i++);
     }
 }
 
@@ -247,6 +248,23 @@ static void epd_commit_full(void) {
     partial_count = 0;
 }
 
+static void epd_commit_partial_all(void) {
+    epd_wake_hw_reset();
+    epd_cmd(0x3C); epd_data(0x80); // Border Hi-Z (no border flash)
+    epd_cmd(0x01); epd_data(0x27); epd_data(0x01); epd_data(0x00);
+    epd_cmd(0x11); epd_data(0x03);
+    epd_cmd(0x21); epd_data(0x00); epd_data(0x80); // Normal polarity: 1=White, 0=Black
+    epd_load_partial_lut();
+
+    epd_stream_rect(0x24, 0, 15, 0, 295); // Write updated menu frame to 0x24
+    epd_cmd(0x22); epd_data(0xC7);        // Fast partial update (~320 ms, no negative flash)
+    epd_cmd(0x20); epd_wait_busy();
+
+    epd_stream_rect(0x26, 0, 15, 0, 295); // Sync 0x26 Old RAM for next edit
+    epd_enter_deep_sleep();
+    partial_count++;
+}
+
 void epd_render_main(const thermostat_cfg_t *cfg, bool bme_ok, int16_t t_room_x10,
                      uint8_t hum_pct, const ot_status_t *st, bool partial_target_only) {
     char buf[16];
@@ -337,7 +355,7 @@ void epd_render_main(const thermostat_cfg_t *cfg, bool bme_ok, int16_t t_room_x1
     epd_commit_full();
 }
 
-void epd_render_menu(const thermostat_cfg_t *cfg, uint8_t sel) {
+void epd_render_menu(const thermostat_cfg_t *cfg, uint8_t sel, bool partial) {
     char val[8];
     memset(epd_fb, 0xFF, sizeof(epd_fb));
     gfx_fill_rect(0, 0, 296, 20, true);
@@ -370,5 +388,11 @@ void epd_render_menu(const thermostat_cfg_t *cfg, uint8_t sel) {
 
     gfx_fill_rect(0, 108, 296, 1, true);
     gfx_text(8, 114, "TURN:EDIT  CLICK:NEXT  HOLD:SAVE", 1, true);
-    epd_commit_full();
+
+    if (partial && partial_count < 20) {
+        epd_commit_partial_all();
+    } else {
+        epd_commit_full();
+    }
 }
+
