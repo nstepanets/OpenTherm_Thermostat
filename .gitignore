@@ -53,3 +53,19 @@ dkms.conf
 
 # debug information files
 *.dwo
+
+# MounRiver Studio / Eclipse CDT build outputs
+obj/
+Debug/
+Release/
+*.bin
+*.lst
+*.siz
+*.args
+*.rsp
+
+# Eclipse / MRS workspace & local IDE settings
+.metadata/
+.settings/
+*.launch
+.template
