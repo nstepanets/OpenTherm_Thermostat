@@ -158,36 +158,29 @@ static bool ot_transact(uint8_t msg_type, uint8_t id, uint16_t val, uint32_t *re
 
     // Encode 1 start (1) + 32 bits + 1 stop (1) into 68 Manchester half-bits (1 -> 10, 0 -> 01)
     uint64_t m = 0;
-    uint32_t full34_hi = 1; // Start bit = 1
-    // Shift start bit (1), 32-bit frame, stop bit (1)
     m = (m << 2) | 0b10; // Start bit '1'
     for (int i = 31; i >= 0; i--) {
         uint8_t b = (frame >> i) & 1;
         m = (m << 2) | (b ? 0b10 : 0b01);
     }
     m = (m << 2) | 0b10; // Stop bit '1'
-    (void)full34_hi;
 
     tx_manchester_bits = m;
     tx_half_idx = 0;
     ot_state = OT_TX_BUSY;
 
     TIM1->CNT = 0;
+    TIM1->INTFR = ~TIM_FLAG_Update;
     TIM2->CNT = 0;
     TIM_Cmd(TIM2, ENABLE);
 
     // Sleep (__WFI) until RX finishes or 850 ms timeout expires
+    uint16_t wraps = 0;
     while (ot_state != OT_RX_DONE) {
         __WFI();
-        if (ot_state == OT_RX_WAIT && TIM1->CNT > 60000) {
-            // Track elapsed ms via software counter if >65ms; simple 800ms guard:
-        }
-        // Safe timeout check using a loop counter of wakeups / timer wraps
-        static uint16_t wraps = 0;
         if (TIM1->INTFR & TIM_FLAG_Update) {
             TIM1->INTFR = ~TIM_FLAG_Update;
             if (++wraps > 13) { // 13 * 65.5 ms = ~850 ms timeout
-                wraps = 0;
                 ot_state = OT_IDLE;
                 return false;
             }
@@ -200,8 +193,28 @@ static bool ot_transact(uint8_t msg_type, uint8_t id, uint16_t val, uint32_t *re
     return true;
 }
 
-static uint16_t calc_flow_f88(const thermostat_cfg_t *cfg, int16_t t_room_x10,
+static uint16_t calc_flow_f88(const thermostat_cfg_t *cfg, bool bme_ok, int16_t t_room_x10,
                               bool out_valid, int16_t t_out_x10, bool *ch_en) {
+    bool use_weather_curve = (cfg->curve_cu > 0 && out_valid);
+
+    // Safe fault behavior when BME280 is disconnected
+    if (!bme_ok) {
+        pi_integral_x100 = 0;
+        if (!use_weather_curve) {
+            // No room sensor AND no outdoor curve -> safely turn CH OFF
+            *ch_en = false;
+            return 0;
+        }
+        // Pure outdoor weather curve (no room trim bias)
+        *ch_en = true;
+        int32_t cold_delta = 100 - t_out_x10; // Pivot at +10.0 °„C
+        if (cold_delta < 0) cold_delta = 0;
+        int32_t flow_x10 = cfg->offset_of_x10 + ((int32_t)cfg->curve_cu * cold_delta) / 4;
+        if (flow_x10 < cfg->offset_of_x10) flow_x10 = cfg->offset_of_x10;
+        if (flow_x10 > cfg->flow_max_x10)  flow_x10 = cfg->flow_max_x10;
+        return (uint16_t)((flow_x10 << 8) / 10);
+    }
+
     int16_t err_x10 = cfg->t_setpoint_x10 - t_room_x10;
     if (err_x10 <= -4) {
         *ch_en = false;
@@ -215,8 +228,8 @@ static uint16_t calc_flow_f88(const thermostat_cfg_t *cfg, int16_t t_room_x10,
     if (pi_integral_x100 < -8000) pi_integral_x100 = -8000;
 
     int32_t flow_x10;
-    if (cfg->curve_cu > 0 && out_valid) {
-        int32_t cold_delta = 100 - t_out_x10; // Pivot at +10.0 ¯C
+    if (use_weather_curve) {
+        int32_t cold_delta = 100 - t_out_x10; // Pivot at +10.0 °„C
         if (cold_delta < 0) cold_delta = 0;
         int32_t curve_x10 = cfg->offset_of_x10 + ((int32_t)cfg->curve_cu * cold_delta) / 4;
         int32_t trim_x10  = (err_x10 * (int32_t)cfg->room_influence)
@@ -233,12 +246,12 @@ static uint16_t calc_flow_f88(const thermostat_cfg_t *cfg, int16_t t_room_x10,
 }
 
 // Call once every 1,000 ms
-void ot_poll_step(thermostat_cfg_t *cfg, int16_t t_room_x10, ot_status_t *st) {
+void ot_poll_step(thermostat_cfg_t *cfg, bool bme_ok, int16_t t_room_x10, ot_status_t *st) {
     static uint8_t cycle = 0;
     uint32_t resp = 0;
     bool ch_enable = false;
 
-    uint16_t tset_f88 = calc_flow_f88(cfg, t_room_x10, st->outdoor_valid, st->t_outdoor_x10, &ch_enable);
+    uint16_t tset_f88 = calc_flow_f88(cfg, bme_ok, t_room_x10, st->outdoor_valid, st->t_outdoor_x10, &ch_enable);
     st->target_flow_f88 = tset_f88;
 
     // 1. Always exchange Mandatory Status (ID 0) every 1 s
@@ -276,8 +289,10 @@ void ot_poll_step(thermostat_cfg_t *cfg, int16_t t_room_x10, ot_status_t *st) {
                 st->t_boiler_x10 = (int16_t)(((int32_t)(int16_t)(resp & 0xFFFF) * 10) >> 8);
             }
             break;
-        case 3: // Write Room Temp (ID 24) + Read Relative Modulation (ID 17)
-            ot_transact(OT_WRITE_DATA, ID_TROOM, (uint16_t)((t_room_x10 << 8) / 10), &resp);
+        case 3: // Write Room Temp (ID 24) only if BME280 is valid + Read Relative Modulation (ID 17)
+            if (bme_ok) {
+                ot_transact(OT_WRITE_DATA, ID_TROOM, (uint16_t)((t_room_x10 << 8) / 10), &resp);
+            }
             if (ot_transact(OT_READ_DATA, ID_REL_MOD, 0, &resp) && ((resp >> 28) & 0x7) == OT_READ_ACK) {
                 st->modulation_pct = (uint8_t)((resp & 0xFFFF) >> 8);
             }

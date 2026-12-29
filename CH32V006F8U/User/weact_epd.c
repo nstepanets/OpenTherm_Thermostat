@@ -7,6 +7,34 @@
 static uint8_t epd_fb[4736];
 static uint8_t partial_count = 0;
 
+// Custom 153-byte SSD1680 Partial-Refresh LUT (High-Contrast Fast Update, ~320 ms)
+static const uint8_t ssd1680_partial_lut[153] = {
+    // Phase level definitions: LUT0(W->W), LUT1(W->B), LUT2(B->W), LUT3(B->B), LUT4(VCOM)
+    0x00,0x40,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x80,0x80,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x40,0x40,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x80,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+
+    // Timing frames: 0x14 = 20 frames (~300 ms @ 65 Hz); increase to 0x1A if darker black needed
+    0x14,0x00,0x00,0x00,0x00,0x00,0x01,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+
+    // Frame rate & driving voltages
+    0x22,0x22,0x22,0x22,0x22,0x22,
+    0x17,0x41,0xA8
+};
+
 // Compact 5x7 ASCII font (0x20..0x5F, uppercase + digits + symbols = 64 chars * 5B = 320 bytes)
 static const uint8_t font5x7[64][5] = {
     {0x00,0x00,0x00,0x00,0x00}, {0x00,0x00,0x5F,0x00,0x00}, {0x00,0x07,0x00,0x07,0x00}, {0x14,0x7F,0x14,0x7F,0x14},
@@ -35,15 +63,26 @@ static void delay_ms(uint16_t ms) {
 
 void epd_gpio_init(void) {
     RCC_PB2PeriphClockCmd(RCC_PB2Periph_GPIOC | RCC_PB2Periph_GPIOD |
-                           RCC_PB2Periph_SPI1 | RCC_PB2Periph_AFIO, ENABLE);
+                          RCC_PB2Periph_SPI1  | RCC_PB2Periph_AFIO, ENABLE);
 
     GPIO_InitTypeDef gpio = {0};
-    // PD0 (EPD_PWR_EN): Start HIGH (Q4 P-MOSFET OFF)
-    gpio.GPIO_Pin = EPD_PWR_PIN;
-    gpio.GPIO_Mode = GPIO_Mode_Out_PP;
     gpio.GPIO_Speed = GPIO_Speed_30MHz;
-    GPIO_Init(EPD_PWR_PORT, &gpio);
-    GPIO_SetBits(EPD_PWR_PORT, EPD_PWR_PIN);
+
+    // SPI1 SCK (PC5) & MOSI (PC6)
+    gpio.GPIO_Pin = EPD_SCK_PIN | EPD_MOSI_PIN;
+    gpio.GPIO_Mode = GPIO_Mode_AF_PP;
+    GPIO_Init(GPIOC, &gpio);
+
+    // CS (PC7) idle HIGH
+    gpio.GPIO_Pin = EPD_CS_PIN;
+    gpio.GPIO_Mode = GPIO_Mode_Out_PP;
+    GPIO_Init(GPIOC, &gpio);
+    GPIO_SetBits(GPIOC, EPD_CS_PIN);
+
+    // DC (PD2) & RST (PD3) idle HIGH
+    gpio.GPIO_Pin = EPD_DC_PIN | EPD_RST_PIN;
+    GPIO_Init(GPIOD, &gpio);
+    GPIO_SetBits(GPIOD, EPD_DC_PIN | EPD_RST_PIN);
 
     // PC0 (EPD_BUSY): Input with EXTI0 wake-up
     gpio.GPIO_Pin = EPD_BUSY_PIN;
@@ -57,24 +96,6 @@ void epd_gpio_init(void) {
     exti.EXTI_Trigger = EXTI_Trigger_Falling;
     exti.EXTI_LineCmd = ENABLE;
     EXTI_Init(&exti);
-}
-
-static void epd_power_on(void) {
-    GPIO_InitTypeDef gpio = {0};
-    gpio.GPIO_Speed = GPIO_Speed_30MHz;
-
-    gpio.GPIO_Pin = EPD_SCK_PIN | EPD_MOSI_PIN;
-    gpio.GPIO_Mode = GPIO_Mode_AF_PP;
-    GPIO_Init(GPIOC, &gpio);
-
-    gpio.GPIO_Pin = EPD_CS_PIN;
-    gpio.GPIO_Mode = GPIO_Mode_Out_PP;
-    GPIO_Init(GPIOC, &gpio);
-    GPIO_SetBits(GPIOC, EPD_CS_PIN);
-
-    gpio.GPIO_Pin = EPD_DC_PIN | EPD_RST_PIN;
-    GPIO_Init(GPIOD, &gpio);
-    GPIO_SetBits(GPIOD, EPD_RST_PIN);
 
     SPI_InitTypeDef spi = {0};
     spi.SPI_Direction = SPI_Direction_1Line_Tx;
@@ -87,33 +108,6 @@ static void epd_power_on(void) {
     spi.SPI_FirstBit = SPI_FirstBit_MSB;
     SPI_Init(SPI1, &spi);
     SPI_Cmd(SPI1, ENABLE);
-
-    GPIO_ResetBits(EPD_PWR_PORT, EPD_PWR_PIN); // Turn Q4 P-MOSFET ON
-    delay_ms(3);
-
-    // Hardware reset pulse
-    GPIO_ResetBits(EPD_RST_PORT, EPD_RST_PIN);
-    delay_ms(10);
-    GPIO_SetBits(EPD_RST_PORT, EPD_RST_PIN);
-    delay_ms(10);
-}
-
-static void epd_power_off(void) {
-    SPI_Cmd(SPI1, DISABLE);
-    // Drive all lines LOW before cutting VCC to prevent ESD diode back-powering
-    GPIO_InitTypeDef gpio = {0};
-    gpio.GPIO_Mode = GPIO_Mode_Out_PP;
-    gpio.GPIO_Speed = GPIO_Speed_30MHz;
-
-    gpio.GPIO_Pin = EPD_SCK_PIN | EPD_MOSI_PIN | EPD_CS_PIN;
-    GPIO_Init(GPIOC, &gpio);
-    GPIO_ResetBits(GPIOC, EPD_SCK_PIN | EPD_MOSI_PIN | EPD_CS_PIN);
-
-    gpio.GPIO_Pin = EPD_DC_PIN | EPD_RST_PIN;
-    GPIO_Init(GPIOD, &gpio);
-    GPIO_ResetBits(GPIOD, EPD_DC_PIN | EPD_RST_PIN);
-
-    GPIO_SetBits(EPD_PWR_PORT, EPD_PWR_PIN); // Cut Q4 P-MOSFET (0 uA)
 }
 
 static void spi_tx(uint8_t b) {
@@ -141,6 +135,33 @@ static void epd_wait_busy(void) {
     while (GPIO_ReadInputDataBit(EPD_BUSY_PORT, EPD_BUSY_PIN) == Bit_SET && --timeout) {
         delay_ms(1);
     }
+}
+
+// Hardware reset wakes SSD1680 from Deep Sleep (0x10) while retaining internal RAM
+static void epd_wake_hw_reset(void) {
+    GPIO_ResetBits(EPD_RST_PORT, EPD_RST_PIN);
+    delay_ms(10);
+    GPIO_SetBits(EPD_RST_PORT, EPD_RST_PIN);
+    delay_ms(10);
+    epd_wait_busy();
+}
+
+// Enter Deep Sleep Mode 1 (~1 uA controller draw, RAM retained)
+static void epd_enter_deep_sleep(void) {
+    epd_cmd(0x10);
+    epd_data(0x01);
+    delay_ms(2);
+}
+
+static void epd_load_partial_lut(void) {
+    epd_cmd(0x32);
+    for (uint8_t i = 0; i < 153; i++) {
+        epd_data(ssd1680_partial_lut[i]);
+    }
+    epd_cmd(0x3F); epd_data(0x22);
+    epd_cmd(0x03); epd_data(0x17);
+    epd_cmd(0x04); epd_data(0x41); epd_data(0xA8); epd_data(0x32);
+    epd_cmd(0x2C); epd_data(0x36); // VCOM = -1.35V (tune 0x28..0x40 for cleanest contrast)
 }
 
 static void epd_set_rect(uint8_t xb0, uint8_t xb1, uint16_t y0, uint16_t y1) {
@@ -212,8 +233,7 @@ static void fmt_temp_x10(char *buf, int16_t t_x10, bool show_plus) {
 }
 
 static void epd_commit_full(void) {
-    epd_power_on();
-    epd_wait_busy();
+    epd_wake_hw_reset();
     epd_cmd(0x12); epd_wait_busy();
     epd_cmd(0x01); epd_data(0x27); epd_data(0x01); epd_data(0x00);
     epd_cmd(0x11); epd_data(0x03);
@@ -223,23 +243,21 @@ static void epd_commit_full(void) {
     epd_stream_rect(0x24, 0, 15, 0, 295);
     epd_cmd(0x22); epd_data(0xF7);
     epd_cmd(0x20); epd_wait_busy();
-    epd_power_off();
+    epd_enter_deep_sleep();
     partial_count = 0;
 }
 
-void epd_render_main(const thermostat_cfg_t *cfg, int16_t t_room_x10,
+void epd_render_main(const thermostat_cfg_t *cfg, bool bme_ok, int16_t t_room_x10,
                      uint8_t hum_pct, const ot_status_t *st, bool partial_target_only) {
     char buf[16];
 
     if (partial_target_only && partial_count < 15) {
         // Target box in landscape: X=180..295, Y=24..71 -> native xb=7..12 (48px), y=180..295
-        epd_power_on();
-        epd_wait_busy();
+        epd_wake_hw_reset();
         epd_cmd(0x3C); epd_data(0x80);
         epd_cmd(0x01); epd_data(0x27); epd_data(0x01); epd_data(0x00);
         epd_cmd(0x11); epd_data(0x03);
-        epd_cmd(0x18); epd_data(0x80);
-        epd_stream_rect(0x26, 7, 12, 180, 295); // Save old target pixels into 0x26
+        epd_load_partial_lut();
 
         gfx_fill_rect(180, 24, 116, 48, false);
         gfx_text(184, 27, "TARGET", 1, true);
@@ -247,14 +265,17 @@ void epd_render_main(const thermostat_cfg_t *cfg, int16_t t_room_x10,
         gfx_text(188, 41, buf, 3, true);
 
         epd_stream_rect(0x24, 7, 12, 180, 295); // Write new target pixels into 0x24
-        epd_cmd(0x22); epd_data(0xFF);
+        epd_cmd(0x22); epd_data(0xC7);          // Custom high-contrast partial LUT
         epd_cmd(0x20); epd_wait_busy();
-        epd_power_off();
+
+        epd_stream_rect(0x26, 7, 12, 180, 295); // Sync 0x26 for next partial comparison
+        epd_enter_deep_sleep();
         partial_count++;
         return;
     }
 
     memset(epd_fb, 0xFF, sizeof(epd_fb)); // Clear to white
+
     // Top status bar
     gfx_fill_rect(0, 21, 296, 2, true);
     gfx_text(6, 7, st->ch_active ? "CH:ON" : "CH:OFF", 1, true);
@@ -276,11 +297,15 @@ void epd_render_main(const thermostat_cfg_t *cfg, int16_t t_room_x10,
     // Vertical divider
     gfx_fill_rect(176, 23, 2, 81, true);
 
-    // Left: Room Temp (scaled 6x -> crisp giant readout)
+    // Left: Room Temp (or "--.-" when BME280 disconnected)
     gfx_text(8, 27, "ROOM TEMP", 1, true);
-    fmt_temp_x10(buf, t_room_x10, false);
-    gfx_text(12, 46, buf, 6, true);
-    gfx_text(158, 46, "C", 2, true);
+    if (bme_ok) {
+        fmt_temp_x10(buf, t_room_x10, false);
+        gfx_text(12, 46, buf, 6, true);
+        gfx_text(158, 46, "C", 2, true);
+    } else {
+        gfx_text(12, 46, "--.-", 6, true);
+    }
 
     // Right-Top: Target
     gfx_text(184, 27, "TARGET", 1, true);
@@ -300,8 +325,12 @@ void epd_render_main(const thermostat_cfg_t *cfg, int16_t t_room_x10,
     // Bottom bar
     gfx_fill_rect(0, 104, 296, 2, true);
     gfx_text(8, 112, "RH:", 1, true);
-    buf[0] = '0' + (hum_pct / 10); buf[1] = '0' + (hum_pct % 10); buf[2] = '%'; buf[3] = '\0';
-    gfx_text(30, 112, buf, 1, true);
+    if (bme_ok) {
+        buf[0] = '0' + (hum_pct / 10); buf[1] = '0' + (hum_pct % 10); buf[2] = '%'; buf[3] = '\0';
+        gfx_text(30, 112, buf, 1, true);
+    } else {
+        gfx_text(30, 112, "--%", 1, true);
+    }
     gfx_text(110, 112, st->bus_ok ? "OT:OK" : "OT:ERR", 1, true);
     gfx_text(200, 112, "HOLD 3S:SETUP", 1, true);
 
@@ -318,27 +347,28 @@ void epd_render_menu(const thermostat_cfg_t *cfg, uint8_t sel) {
     int16_t vals[4] = {cfg->curve_cu, cfg->offset_of_x10 / 10, cfg->room_influence, cfg->flow_max_x10 / 10};
 
     for (uint8_t i = 0; i < 4; i++) {
-int16_t y = 26 + i * 20;
-bool s = (i == sel);
-if (s) gfx_fill_rect(4, y - 2, 150, 16, true);
-gfx_text(8, y + 2, names[i], 1, !s);
-val [0] = (vals[i] >= 10) ? ('0' + vals[i] / 10) : ' ';
-val [1] = '0' + (vals[i] % 10);
-val [2] = '\0';
-gfx_text(132, y + 2, val, 1, !s);
-}
-// Live Curve Graph on right (X: 175..285, Y: 28..95)
-gfx_fill_rect(175, 28, 1, 68, true);
-gfx_fill_rect(175, 95, 110, 1, true);
-for (int16_t dx = 0; dx <= 100; dx += 5) {
-// dx = 0..100 maps T_out = +10°„C down to -30°„C (40°„C span -> cold_delta_x10 = dx * 4)
-int32_t t_flow = (cfg->offset_of_x10 / 10) + ((int32_t)cfg->curve_cu * (dx * 4)) / 40;
-if (t_flow > (cfg->flow_max_x10 / 10)) t_flow = (cfg->flow_max_x10 / 10);
-int16_t py = 95 - (int16_t)(t_flow - 20); // 20°„C at bottom, 85°„C near top
-if (py < 28) py = 28;
-gfx_fill_rect(176 + dx, py, 2, 2, true);
-}
-gfx_fill_rect(0, 108, 296, 1, true);
-gfx_text(8, 114, "TURN:EDIT  CLICK:NEXT  HOLD:SAVE", 1, true);
-epd_commit_full();
+        int16_t y = 26 + i * 20;
+        bool s = (i == sel);
+        if (s) gfx_fill_rect(4, y - 2, 150, 16, true);
+        gfx_text(8, y + 2, names[i], 1, !s);
+        val[0] = (vals[i] >= 10) ? ('0' + vals[i] / 10) : ' ';
+        val[1] = '0' + (vals[i] % 10);
+        val[2] = '\0';
+        gfx_text(132, y + 2, val, 1, !s);
+    }
+
+    // Live Curve Graph on right (X: 175..285, Y: 28..95)
+    gfx_fill_rect(175, 28, 1, 68, true);
+    gfx_fill_rect(175, 95, 110, 1, true);
+    for (int16_t dx = 0; dx <= 100; dx += 5) {
+        int32_t t_flow = (cfg->offset_of_x10 / 10) + ((int32_t)cfg->curve_cu * (dx * 4)) / 40;
+        if (t_flow > (cfg->flow_max_x10 / 10)) t_flow = (cfg->flow_max_x10 / 10);
+        int16_t py = 95 - (int16_t)(t_flow - 20);
+        if (py < 28) py = 28;
+        gfx_fill_rect(176 + dx, py, 2, 2, true);
+    }
+
+    gfx_fill_rect(0, 108, 296, 1, true);
+    gfx_text(8, 114, "TURN:EDIT  CLICK:NEXT  HOLD:SAVE", 1, true);
+    epd_commit_full();
 }

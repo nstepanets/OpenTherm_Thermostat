@@ -114,6 +114,9 @@ int main(void) {
     SysTick->CTLR = 0x0F;
     NVIC_EnableIRQ(SysTick_IRQn);
 
+    /* Allow C3 (1,000 uF) reservoir capacitor to charge on cold bus boot */
+    Delay_Ms(600);
+
     cfg_load(&cfg);
     epd_gpio_init();
     encoder_init();
@@ -121,18 +124,18 @@ int main(void) {
 
     int16_t t_room_x10 = 210;
     uint8_t hum_pct    = 50;
-    if (bme280_init()) {
-        bme280_read_forced(&t_room_x10, &hum_pct);
-    }
+    bool    bme_inited = bme280_init();
+    bool    bme_ok     = bme_inited ? bme280_read_forced(&t_room_x10, &hum_pct) : false;
 
     /* Initial boot full e-Paper refresh */
-    epd_render_main(&cfg, t_room_x10, hum_pct, &ot_st, false);
+    epd_render_main(&cfg, bme_ok, t_room_x10, hum_pct, &ot_st, false);
 
     uint32_t last_ot_ms       = 0;
     uint32_t last_bme_ms      = 0;
     uint32_t last_full_epd_ms = 0;
     uint32_t pending_epd_ms   = 0;
     uint32_t pending_save_ms  = 0;
+    bool     force_full_epd   = false;
 
     bool    in_menu  = false;
     uint8_t menu_idx = 0;
@@ -172,7 +175,7 @@ int main(void) {
                 } else {
                     in_menu = false;
                     cfg_save(&cfg);
-                    epd_render_main(&cfg, t_room_x10, hum_pct, &ot_st, false);
+                    epd_render_main(&cfg, bme_ok, t_room_x10, hum_pct, &ot_st, false);
                 }
             } else if (held > 30 && in_menu) {
                 menu_idx = (menu_idx + 1) & 0x03;
@@ -183,7 +186,7 @@ int main(void) {
         /* 3. Mandatory 1,000 ms OpenTherm Poll */
         if ((now - last_ot_ms) >= 1000) {
             last_ot_ms = now;
-            ot_poll_step(&cfg, t_room_x10, &ot_st);
+            ot_poll_step(&cfg, bme_ok, t_room_x10, &ot_st);
 
             /* Execute deferred Flash save safely inside OpenTherm idle gap */
             if (pending_save_ms && (int32_t)(now - pending_save_ms) >= 0) {
@@ -192,18 +195,27 @@ int main(void) {
             }
         }
 
-        /* 4. Read BME280 in Forced Mode every 10 s (0.1 uA idle) */
+        /* 4. Read BME280 in Forced Mode every 10 s (auto-recovers if hot-plugged) */
         if ((now - last_bme_ms) >= 10000) {
             last_bme_ms = now;
-            int16_t new_t;
-            uint8_t new_h;
-            if (bme280_read_forced(&new_t, &new_h)) {
-                if (new_t != t_room_x10 && !in_menu && pending_epd_ms == 0) {
-                    pending_epd_ms = now + 100;
-                }
-                t_room_x10 = new_t;
-                hum_pct    = new_h;
+            int16_t new_t = t_room_x10;
+            uint8_t new_h = hum_pct;
+
+            if (!bme_inited) {
+                bme_inited = bme280_init();
             }
+            bool new_ok = bme_inited ? bme280_read_forced(&new_t, &new_h) : false;
+            if (!new_ok) {
+                bme_inited = false;
+            }
+
+            if ((new_ok != bme_ok || (new_ok && new_t != t_room_x10)) && !in_menu) {
+                force_full_epd = true;
+                pending_epd_ms = now + 100;
+            }
+            bme_ok     = new_ok;
+            t_room_x10 = new_t;
+            hum_pct    = new_h;
         }
 
         /* 5. Execute Deferred e-Paper Refresh (Partial or Periodic Full) */
@@ -212,8 +224,9 @@ int main(void) {
             if (in_menu) {
                 epd_render_menu(&cfg, menu_idx);
             } else {
-                bool full_due = ((now - last_full_epd_ms) >= 600000UL); /* Every 10 min */
-                epd_render_main(&cfg, t_room_x10, hum_pct, &ot_st, !full_due);
+                bool full_due = force_full_epd || ((now - last_full_epd_ms) >= 600000UL); /* Every 10 min */
+                force_full_epd = false;
+                epd_render_main(&cfg, bme_ok, t_room_x10, hum_pct, &ot_st, !full_due);
                 if (full_due) last_full_epd_ms = now;
             }
         }
