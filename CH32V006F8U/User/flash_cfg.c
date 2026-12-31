@@ -48,6 +48,14 @@ void cfg_load(thermostat_cfg_t *cfg) {
 }
 
 void cfg_save(thermostat_cfg_t *cfg) {
+    thermostat_cfg_t stored;
+    cfg_load(&stored);
+
+    /* Compare all setting fields (ignore seq and crc16); skip write if identical */
+    if (memcmp(cfg, &stored, sizeof(thermostat_cfg_t) - 6) == 0) {
+        return;
+    }
+
     uint32_t page_buf[64]; /* 64 * 4 bytes = 256-byte Flash page */
     memcpy(page_buf, (const void *)CFG_PAGE_ADDR, 256);
 
