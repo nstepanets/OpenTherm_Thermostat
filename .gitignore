@@ -76,3 +76,15 @@ Release/
 .settings/
 *.launch
 .template
+
+# MounRiver Studio 2 workspace & local IDE state
+*.mrs-workspace
+.mrs/cache/
+.mrs/tmp/
+.mrs/*.log
+
+# VS Code / Editor & C++ IntelliSense Caches
+.vscode/.browse.c_cpp.db*
+.vscode/ipch/
+.cache/
+compile_commands.json
