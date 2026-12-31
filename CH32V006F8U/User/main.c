@@ -14,7 +14,9 @@ extern void ot_rx_edge_isr(void);
 
 static volatile uint32_t sys_ms = 0;
 static volatile int8_t   enc_delta = 0;
-static volatile bool     btn_pressed_flag = false;
+static volatile uint32_t btn_down_ms     = 0;
+static volatile uint32_t btn_held_ms     = 0;
+static volatile bool     btn_event_ready = false;
 
 static thermostat_cfg_t cfg;
 static ot_status_t      ot_st = {0};
@@ -61,10 +63,19 @@ void EXTI7_0_IRQHandler(void) {
         EXTI_ClearITPendingBit(EXTI_Line4);
         ot_rx_edge_isr();
     }
-    /* EXTI3: Encoder Pushbutton falling edge (PC3) */
+    /* EXTI3: Encoder Pushbutton rising & falling edges (PC3) */
     if (EXTI_GetITStatus(EXTI_Line3) != RESET) {
         EXTI_ClearITPendingBit(EXTI_Line3);
-        btn_pressed_flag = true;
+        if (GPIO_ReadInputDataBit(ENC_BTN_PORT, ENC_BTN_PIN) == Bit_RESET) {
+            btn_down_ms = sys_ms; /* Button pressed down */
+        } else if (btn_down_ms != 0) {
+            uint32_t dur = sys_ms - btn_down_ms;
+            btn_down_ms = 0;
+            if (dur >= 30) {      /* 30 ms hardware debounce */
+                btn_held_ms = dur;
+                btn_event_ready = true;
+            }
+        }
     }
     /* EXTI0: e-Paper BUSY falling edge (PC0) */
     if (EXTI_GetITStatus(EXTI_Line0) != RESET) {
@@ -78,24 +89,28 @@ static void encoder_init(void) {
 
     RCC_PB2PeriphClockCmd(RCC_PB2Periph_GPIOC | RCC_PB2Periph_GPIOD | RCC_PB2Periph_AFIO, ENABLE);
 
-    /* External 220k pull-ups are fitted on PCB */
+    /* PC3 (ENC_BTN): Internal pull-up + both-edge EXTI3 */
+    GPIO_InitStructure.GPIO_Pin  = ENC_BTN_PIN;
+    GPIO_InitStructure.GPIO_Mode = GPIO_Mode_IPU;
+    GPIO_Init(GPIOC, &GPIO_InitStructure);
+
+    GPIO_InitStructure.GPIO_Pin  = ENC_A_PIN;
     GPIO_InitStructure.GPIO_Mode = GPIO_Mode_IN_FLOATING;
-    GPIO_InitStructure.GPIO_Pin  = ENC_BTN_PIN | ENC_A_PIN;
     GPIO_Init(GPIOC, &GPIO_InitStructure);
 
     GPIO_InitStructure.GPIO_Pin  = ENC_B_PIN;
+    GPIO_InitStructure.GPIO_Mode = GPIO_Mode_IN_FLOATING;
     GPIO_Init(GPIOD, &GPIO_InitStructure);
 
-    /* Seed initial quadrature state so first turn registers cleanly */
+    /* Seed initial quadrature state */
     uint8_t a = (GPIO_ReadInputDataBit(ENC_A_PORT, ENC_A_PIN) == Bit_SET) ? 1 : 0;
     uint8_t b = (GPIO_ReadInputDataBit(ENC_B_PORT, ENC_B_PIN) == Bit_SET) ? 1 : 0;
     q_prev = (a << 1) | b;
 
-    /* Only EXTI3 needed for button (EXTI6 removed) */
     GPIO_EXTILineConfig(GPIO_PortSourceGPIOC, GPIO_PinSource3);
     EXTI_InitStructure.EXTI_Line    = EXTI_Line3;
     EXTI_InitStructure.EXTI_Mode    = EXTI_Mode_Interrupt;
-    EXTI_InitStructure.EXTI_Trigger = EXTI_Trigger_Falling;
+    EXTI_InitStructure.EXTI_Trigger = EXTI_Trigger_Rising_Falling;
     EXTI_InitStructure.EXTI_LineCmd = ENABLE;
     EXTI_Init(&EXTI_InitStructure);
 }
@@ -189,25 +204,22 @@ int main(void) {
             }
         }
 
-        /* 2. Handle Encoder Pushbutton (Short click vs 2.5 s Hold) */
-        if (btn_pressed_flag) {
-            btn_pressed_flag = false;
-            uint32_t press_start = sys_ms;
-            while (GPIO_ReadInputDataBit(ENC_BTN_PORT, ENC_BTN_PIN) == Bit_RESET) {
-                if ((sys_ms - press_start) > 2500) break;
+                /* 2. Handle Encoder Pushbutton (Instant 2.0 s Hold + Debounced Short Click) */
+        if (btn_down_ms != 0 && (now - btn_down_ms) >= 2000) {
+            btn_down_ms = 0; /* Consume hold immediately so release won't also fire a click */
+            if (!in_menu) {
+                in_menu = true;
+                menu_idx = 0;
+                epd_render_menu(&cfg, menu_idx, false);
+            } else {
+                in_menu = false;
+                cfg_save(&cfg);
+                epd_render_main(&cfg, bme_ok, t_room_x10, hum_pct, &ot_st, false);
             }
-            uint32_t held = sys_ms - press_start;
-            if (held >= 2500) {
-                if (!in_menu) {
-                    in_menu = true;
-                    menu_idx = 0;
-                    epd_render_menu(&cfg, menu_idx, false);
-                } else {
-                    in_menu = false;
-                    cfg_save(&cfg);
-                    epd_render_main(&cfg, bme_ok, t_room_x10, hum_pct, &ot_st, false);
-                }
-            } else if (held > 30 && in_menu) {
+        }
+        if (btn_event_ready) {
+            btn_event_ready = false;
+            if (in_menu && btn_held_ms < 2000) {
                 menu_idx = (menu_idx + 1) & 0x03;
                 epd_render_menu(&cfg, menu_idx, true);
             }
