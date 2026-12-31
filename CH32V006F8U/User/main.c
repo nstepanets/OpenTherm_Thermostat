@@ -19,10 +19,39 @@ static volatile bool     btn_pressed_flag = false;
 static thermostat_cfg_t cfg;
 static ot_status_t      ot_st = {0};
 
+/* 16-entry Gray-code quadrature transition table (+1 CW, -1 CCW, 0 invalid/bounce) */
+static const int8_t q_lut[16] = {
+     0, -1, +1,  0,
+    +1,  0,  0, -1,
+    -1,  0,  0, +1,
+     0, +1, -1,  0
+};
+static uint8_t q_prev = 0;
+static int8_t  q_acc  = 0;
+
 void SysTick_Handler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
 void SysTick_Handler(void) {
     SysTick->SR = 0;
     sys_ms++;
+
+    /* Poll EC11 quadrature pins every 1 ms */
+    uint8_t a = (GPIO_ReadInputDataBit(ENC_A_PORT, ENC_A_PIN) == Bit_SET) ? 1 : 0;
+    uint8_t b = (GPIO_ReadInputDataBit(ENC_B_PORT, ENC_B_PIN) == Bit_SET) ? 1 : 0;
+    uint8_t curr = (a << 1) | b;
+
+    if (curr != q_prev) {
+        q_acc += q_lut[(q_prev << 2) | curr];
+        q_prev = curr;
+
+        /* Change '4' to '2' if 1 physical click changes setpoint by 1.0 C instead of 0.5 C */
+        if (q_acc >= 4) {
+            enc_delta++;
+            q_acc = 0;
+        } else if (q_acc <= -4) {
+            enc_delta--;
+            q_acc = 0;
+        }
+    }
 }
 
 void EXTI7_0_IRQHandler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
@@ -31,12 +60,6 @@ void EXTI7_0_IRQHandler(void) {
     if (EXTI_GetITStatus(EXTI_Line4) != RESET) {
         EXTI_ClearITPendingBit(EXTI_Line4);
         ot_rx_edge_isr();
-    }
-    /* EXTI6: Rotary Encoder Phase B falling edge (PD6) */
-    if (EXTI_GetITStatus(EXTI_Line6) != RESET) {
-        EXTI_ClearITPendingBit(EXTI_Line6);
-        if (GPIO_ReadInputDataBit(ENC_A_PORT, ENC_A_PIN) == Bit_SET) enc_delta++;
-        else                                                         enc_delta--;
     }
     /* EXTI3: Encoder Pushbutton falling edge (PC3) */
     if (EXTI_GetITStatus(EXTI_Line3) != RESET) {
@@ -57,18 +80,21 @@ static void encoder_init(void) {
 
     /* External 220k pull-ups are fitted on PCB */
     GPIO_InitStructure.GPIO_Mode = GPIO_Mode_IN_FLOATING;
-
-    GPIO_InitStructure.GPIO_Pin = ENC_BTN_PIN | ENC_A_PIN;
+    GPIO_InitStructure.GPIO_Pin  = ENC_BTN_PIN | ENC_A_PIN;
     GPIO_Init(GPIOC, &GPIO_InitStructure);
 
-    GPIO_InitStructure.GPIO_Pin = ENC_B_PIN;
+    GPIO_InitStructure.GPIO_Pin  = ENC_B_PIN;
     GPIO_Init(GPIOD, &GPIO_InitStructure);
 
-    GPIO_EXTILineConfig(GPIO_PortSourceGPIOD, GPIO_PinSource6); /* ENC_B -> EXTI6 */
-    GPIO_EXTILineConfig(GPIO_PortSourceGPIOC, GPIO_PinSource3); /* ENC_BTN -> EXTI3 */
+    /* Seed initial quadrature state so first turn registers cleanly */
+    uint8_t a = (GPIO_ReadInputDataBit(ENC_A_PORT, ENC_A_PIN) == Bit_SET) ? 1 : 0;
+    uint8_t b = (GPIO_ReadInputDataBit(ENC_B_PORT, ENC_B_PIN) == Bit_SET) ? 1 : 0;
+    q_prev = (a << 1) | b;
 
-    EXTI_InitStructure.EXTI_Line = EXTI_Line6 | EXTI_Line3;
-    EXTI_InitStructure.EXTI_Mode = EXTI_Mode_Interrupt;
+    /* Only EXTI3 needed for button (EXTI6 removed) */
+    GPIO_EXTILineConfig(GPIO_PortSourceGPIOC, GPIO_PinSource3);
+    EXTI_InitStructure.EXTI_Line    = EXTI_Line3;
+    EXTI_InitStructure.EXTI_Mode    = EXTI_Mode_Interrupt;
     EXTI_InitStructure.EXTI_Trigger = EXTI_Trigger_Falling;
     EXTI_InitStructure.EXTI_LineCmd = ENABLE;
     EXTI_Init(&EXTI_InitStructure);
@@ -155,11 +181,11 @@ int main(void) {
                 cfg.t_setpoint_x10 += d * 5; /* 0.5 C per detent */
                 if (cfg.t_setpoint_x10 > 300) cfg.t_setpoint_x10 = 300;
                 if (cfg.t_setpoint_x10 < 100) cfg.t_setpoint_x10 = 100;
-                pending_epd_ms  = now + 350;  /* Partial refresh 350 ms after stop */
+                pending_epd_ms  = now + 100;  /* Partial refresh 350 ms after stop */
                 pending_save_ms = now + 8000; /* Save to Flash 8 s after stop */
             } else {
                 adjust_menu_param(menu_idx, (d > 0) ? 1 : -1);
-                pending_epd_ms = now + 250;
+                pending_epd_ms = now + 100;
             }
         }
 
@@ -188,7 +214,7 @@ int main(void) {
         }
 
         /* 3. Mandatory 1,000 ms OpenTherm Poll */
-        if ((now - last_ot_ms) >= 1000) {
+        if (!in_menu && (now - last_ot_ms) >= 1000) {
             last_ot_ms = now;
             ot_poll_step(&cfg, bme_ok, t_room_x10, &ot_st);
 
